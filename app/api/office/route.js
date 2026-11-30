@@ -2,12 +2,12 @@ import { commission, gmInstruction } from '@/lib/office/commission.mjs'
 import { chairMeeting } from '@/lib/office/meeting-chair.mjs'
 import { meetingAction } from '@/lib/office/meetings.mjs'
 import { isOfficeOwner } from '@/lib/office/access'
-import { recordOwnerDecision, supplyEvidence } from '@/lib/office/assignment.mjs'
+import { draftReview, draftRoundLimitPause, draftRoundLimitReached, externalPermissionScope, internalPlanScope, recordOwnerDecision, supplyEvidence } from '@/lib/office/assignment.mjs'
 import { companyContext, roles, sharedWork } from '@/lib/office/roles.mjs'
 import { trackedReply, usageSummary, pricedModel } from '@/lib/office/usage.mjs'
 import { findDiscussionTasks, discussionInput } from '@/lib/office/task-conversation.mjs'
 import { officeBriefing } from '@/lib/office/dashboard.mjs'
-import { newGoal, goalDecision, sharedKnowledge } from '@/lib/office/goals.mjs'
+import { authorisedDelivery, goalDecision, newGoal, sharedKnowledge, updateDraftReview } from '@/lib/office/goals.mjs'
 import { after } from 'next/server'
 import { manageAssignment, needsManagement } from '@/lib/office/manage.mjs'
 import { officeProviderConfigured, officeModel } from '@/lib/office/provider.mjs'
@@ -40,6 +40,12 @@ function textField(value, label, max) {
     throw new OfficeError(`${label} must contain between 1 and ${max} characters.`, 400)
   }
   return value.trim()
+}
+
+function requireDecisionTarget(body, current) {
+  if (!current || !Number.isSafeInteger(current.version) || body.version !== current.version || body.scope !== current.scope) {
+    throw new OfficeError('This decision is unavailable for the selected version and scope. Refresh and review the current record.', 409)
+  }
 }
 
 export async function POST(request) {
@@ -89,7 +95,8 @@ export async function POST(request) {
         if (!Number.isSafeInteger(maxTaskCents) || maxTaskCents < 1 || maxTaskCents > 100000 ||
           !Number.isSafeInteger(maxScopeCalls) || maxScopeCalls < 1 || maxScopeCalls > 60 ||
           !Number.isSafeInteger(maxRounds) || maxRounds < 1 || maxRounds > 4) throw new OfficeError('Check the cost, call and revision limits.',400)
-        return {...current,maxTaskCents,maxScopeCalls,maxRounds}
+        return {...current,maxTaskCents,maxScopeCalls,maxRounds,assignments:current.assignments.map(task =>
+          task.pause === draftRoundLimitPause && !draftRoundLimitReached(task, maxRounds) ? { ...task, pause: null } : task)}
       }
       if (body.action === 'budget') {
         const cents = body.monthlyBudgetCents
@@ -141,7 +148,7 @@ export async function POST(request) {
             companyContext, job: roles[body.role],
             instruction: 'Answer as the named teammate in clear British English. Speak naturally to Nabil, as a colleague. Start with the answer. Skip greetings, recaps and generic offers of help. For several points give one short line per point in the same order. For an office briefing cover today’s priority, blockers and decisions using the supplied records, including when there is nothing awaiting him. In a follow-up use the previous exchange. Usually use fewer than 75 words unless he asks for detail. For requests relating to your work, explain the next step you can take and ask a focused question only if needed. Use the supplied records and distinguish what you know from a proposal. Do not claim work happened without a recorded handover. Never invent or calculate project figures. Return content and a spokenSummary with the main takeaway and any decision in one or two short, complete sentences.' + (canCommission
               ? ' ' + gmInstruction
-              : discussion ? ' Answer this question from the selected assignment. Compare the two most recent drafts when asked what changed. Attribute the reason to recorded feedback or say the reason is unrecorded. Ask for approval only at strategy_decision or awaiting_owner_review. A filed internal deliverable does not prove a business target was met. Treat a quality pass, recommendation and owner approval as different events. If the record or excerpt is insufficient, say precisely what is missing. This is a discussion of saved work. Omit assignmentBrief.'
+              : discussion ? ' Answer this question from the selected assignment. Compare the two most recent drafts when asked what changed. Attribute the reason to recorded feedback or say the reason is unrecorded. Use the saved review status to distinguish a quality pass, recommendation, internal plan approval, draft acceptance and separate external permission. Internal drafting and draft acceptance are not implementation or evidence of a business result. If the record or excerpt is insufficient, say precisely what is missing. This is a discussion of saved work. Omit assignmentBrief.'
               : ' This exchange is advisory. Use shared records for your answer.'),
             input: discussion ? discussion.input : {
               knowledge:sharedKnowledge(current),
@@ -172,15 +179,36 @@ export async function POST(request) {
         const goal = newGoal([textField(body.brief,'Follow-up',1200)],(task.recommendation || task.proposals?.at(-1)?.summary || task.brief).slice(0,1800))
         return {...current,assignments:[{...goal,originId:task.id},...current.assignments]}
       }
-      if (body.action === 'goal_decide' && task.kind === 'goal')
+      if (body.action === 'goal_decide' && task.kind === 'goal') {
+        requireDecisionTarget(body, { version: task.proposals.at(-1)?.version, scope: internalPlanScope })
         return goalDecision(current,task,body.decision,textField(body.note || (body.decision === 'approve' ? 'Approved for internal work.' : ''),'Decision note',1500),at())
+      }
+      if (body.action === 'decide') {
+        requireDecisionTarget(body, draftReview(task))
+        if (typeof body.accepted !== 'boolean') throw new OfficeError('Choose whether to accept the draft or request changes.', 400)
+        if (task.kind === 'delivery' && !authorisedDelivery(task, current)) {
+          throw new OfficeError('The approved plan for this draft is unavailable.', 409)
+        }
+        if (!body.accepted && task.kind !== 'delivery') {
+          throw new OfficeError('Review a strategy to continue work on this historical assignment.', 409)
+        }
+        const now = at()
+        const draft = recordOwnerDecision(task, {
+          accepted: body.accepted, version: body.version, scope: body.scope,
+          note: textField(body.note ?? (body.accepted ? 'Accepted for internal use.' : ''), 'Decision note', 2000), at: now,
+        })
+        const updated = !body.accepted && draftRoundLimitReached(task, current.maxRounds)
+          ? { ...draft, pause: draftRoundLimitPause } : draft
+        return { ...current, assignments: updateDraftReview(current.assignments, updated, now) }
+      }
       let updated
       if (body.action === 'permission') {
+        requireDecisionTarget(body, { version: task.approved?.version, scope: externalPermissionScope })
         const note = task.approved?.permissions?.[body.index]
         if (!Number.isSafeInteger(body.index) || !note || task.clearances?.[body.index] || !['approve','decline'].includes(body.decision))
           throw new OfficeError('This permission is unavailable.',409)
-        updated = {...task,clearances:{...task.clearances,[body.index]:{note,decision:body.decision,at:at()}}}
-      } else if (body.action === 'plan_existing' && !task.kind && task.status !== 'completed') {
+        updated = {...task,clearances:{...task.clearances,[body.index]:{note,decision:body.decision,version:body.version,scope:body.scope,at:at()}}}
+      } else if (body.action === 'plan_existing' && !task.kind && !['completed', 'draft_accepted'].includes(task.status)) {
         const goal = newGoal([task.brief],task.evidence || '')
         updated = {...goal,id:task.id,legacyRecord:task}
       } else if (body.action === 'plan_followup' && task.status === 'suggested') {
@@ -198,8 +226,6 @@ export async function POST(request) {
           throw new OfficeError('Combined evidence must fit within 12,000 characters.', 400)
         }
         updated = supplyEvidence(task, evidence, at())
-      } else if (body.action === 'decide' && task.status === 'awaiting_owner_review' && typeof body.accepted === 'boolean') {
-        updated = recordOwnerDecision(task, { accepted: body.accepted, note: textField(body.note, 'Decision note', 2000), at: at() })
       } else {
         throw new OfficeError('This action is unavailable for the assignment.', 409)
       }

@@ -1,19 +1,20 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
+import { draftReview } from '@/lib/office/assignment.mjs'
 import { roles } from '@/lib/office/roles.mjs'
 import { eventLabel, eventText } from '@/lib/office/task-conversation.mjs'
 import VoiceControls from './VoiceControls'
 import Meetings from './Meetings'
 import { Organisation, Usage, WorkSummary } from './OfficeOverview'
 import { GoalHome, GoalCard } from './GoalBoard'
-import { nextStep, needsDecision, finished, blocked } from '@/lib/office/dashboard.mjs'
+import { archivedDraft, archivedDraftLabel, nextStep, needsDecision, finished, blocked } from '@/lib/office/dashboard.mjs'
 import styles from './office.module.css'
 
 const labels = {
   queued: 'With Omar', assigned: 'Assigned', in_progress: 'In progress',
   with_gm: 'With Omar for recommendation', blocked: 'Blocked', quality_blocked: 'Blocked by Emma', revision_requested: 'Revision requested',
-  awaiting_quality_review: 'With Emma', awaiting_owner_review: 'Your decision', completed: 'Completed',
+  awaiting_quality_review: 'With Emma', awaiting_owner_review: 'Internal draft for your decision',
 }
 
 async function loadOffice(signal = AbortSignal.timeout(8000)) {
@@ -35,6 +36,42 @@ function SavedRecords({ task, source }) {
       </details>
     })}
   </details>
+}
+
+function AssignmentHistory({ task }) {
+  return <details>
+    <summary>Assignment history</summary>
+    <ol>{task.history.map((event, index) => (
+      <li key={index}>
+        <strong>{roles[event.by]?.name ?? (event.by === 'office' ? 'Office' : 'You')}</strong> · {eventLabel(event)} · <time dateTime={event.at}>{event.at}</time>
+        <p className={styles.content}>{eventText(event)}</p>
+      </li>
+    ))}</ol>
+  </details>
+}
+
+export function DraftDecision({ task, act, busy, open }) {
+  const review = draftReview(task)
+  if (!review) return <p>This record needs a current review from Emma and recommendation from Omar before you can decide.</p>
+  return <>
+    <p><strong>Omar’s recommendation · version {review.version}</strong> {review.recommendation}</p>
+    <p>Acceptance applies to this internal draft. Implementation requires separate authority.</p>
+    <form key={review.version} onSubmit={event => {
+      event.preventDefault()
+      const accepted = event.nativeEvent.submitter?.value === 'accept'
+      const note = new FormData(event.currentTarget).get('note').trim()
+      void act('decide', {
+        id: task.id, version: review.version, scope: review.scope, accepted, note: note || (accepted ? 'Accepted for internal use.' : ''),
+      }, data => open(data.assignments.find(item => item.id === task.id)))
+    }}>
+      <label htmlFor={'note-' + task.id}>Comments for the team (required for changes)</label>
+      <textarea id={'note-' + task.id} maxLength={2000} name="note" />
+      <div className={styles.heading}>
+        <button type="submit" value="accept" disabled={busy}>Accept internal draft</button>
+        {task.kind === 'delivery' && <button type="submit" value="revise" disabled={busy}>Request changes</button>}
+      </div>
+    </form>
+  </>
 }
 
 export default function Office() {
@@ -180,7 +217,7 @@ export default function Office() {
           <button type="button" aria-pressed={view === 'home'} onClick={()=>setView('home')}>Overview</button>
           <button type="button" aria-pressed={view === 'brief'} onClick={() => { setRole('omar'); setView('brief') }}>Brief Omar</button>
           <button type="button" aria-pressed={view === 'work'} onClick={() => setView('work')}>Work board</button>
-          <button type="button" aria-pressed={view === 'decision'} onClick={() => setView('decision')}>For your approval ({counts.decision})</button>
+          <button type="button" aria-pressed={view === 'decision'} onClick={() => setView('decision')}>Your decisions ({counts.decision})</button>
           <button type="button" aria-pressed={view === 'meetings'} onClick={()=>setView('meetings')}>Meetings</button>
           <button type="button" aria-pressed={view === 'team'} onClick={() => setView('team')}>Organisation</button>
           <button type="button" aria-pressed={view === 'usage'} onClick={() => setView('usage')}>Usage</button>
@@ -297,14 +334,14 @@ export default function Office() {
       {view === 'usage' && <Usage state={state} act={act} busy={busy} open={openTask} />}
       {['work','decision'].includes(view) && <section className={styles.panel} aria-labelledby="work-heading" aria-busy={busy}>
         <div className={styles.heading}>
-          <h2 id="work-heading">{view === 'decision' ? 'For your approval' : 'Team work'}</h2>
+          <h2 id="work-heading">{view === 'decision' ? 'Your decisions' : 'Team work'}</h2>
           <button type="button" disabled={busy} onClick={refresh}>Refresh</button>
         </div>
         {busy && <p role="status">Office action in progress…</p>}
-        {view === 'decision' && !counts.decision && <p>Nothing needs your approval.</p>}
-        {view === 'work' && !assignments.some(task => !['awaiting_owner_review', 'completed'].includes(task.status)) && <p>No work in progress.</p>}
+        {view === 'decision' && !counts.decision && <p>Nothing is waiting for your decision.</p>}
+        {view === 'work' && !assignments.some(task => !needsDecision(task) && !finished(task)) && <p>No work in progress.</p>}
         {assignments.filter(t=>t.kind === 'goal' && (view === 'work' || needsDecision(t))).map(t=><GoalCard key={t.id} task={t} tasks={assignments} act={act} busy={busy} ask={askButton} open={openTask} />)}
-        {assignments.filter(t=>t.kind !== 'goal').filter(task => view === 'decision' ? task.status === 'awaiting_owner_review' : !['awaiting_owner_review', 'completed'].includes(task.status)).map((task) => (
+        {assignments.filter(t=>t.kind !== 'goal').filter(task => view === 'decision' ? task.status === 'awaiting_owner_review' : task.status !== 'awaiting_owner_review' && !finished(task)).map((task) => (
           <article id={'task-' + task.id} key={task.id} className={styles.task}>
             <div className={styles.heading}>
               <strong>{task.brief}</strong>
@@ -321,23 +358,11 @@ export default function Office() {
               <p><strong>Success criteria</strong> {task.delegation.criteria}</p>
               {task.delegation.consultations?.map(item=><p key={item.role}><strong>{roles[item.role].name}</strong> · {item.question}</p>)}
             </details>}
-            <p><small>Latest handover · {roles[task.history.at(-1)?.by]?.name || 'You'} · {task.history.at(-1)?.action.replaceAll('_',' ')}</small></p>
-            {task.status === 'awaiting_owner_review' && task.recommendation && <p><strong>Omar recommends</strong> {task.recommendation}</p>}
-            {task.deliverable && <p className={styles.content}>{task.deliverable.content}</p>}
+            {task.history.length > 0 && <p><small>Latest handover · {roles[task.history.at(-1).by]?.name || 'You'} · {eventLabel(task.history.at(-1))}</small></p>}
+            {task.deliverable && <><strong>Internal draft · version {task.deliverable.version}</strong><p className={styles.content}>{task.deliverable.content}</p></>}
             {task.status === 'blocked' && <p>{task.history.at(-1)?.note}</p>}
-            {task.review && <p><strong>Emma · {task.review.verdict}</strong> {task.review.reasons}</p>}
-            <details>
-              <summary>Assignment history</summary>
-              <ol>
-                {task.history.map((event, index) => (
-                  <li key={index}>
-                    <strong>{roles[event.by]?.name ?? 'You'}</strong> · {event.action.replaceAll('_', ' ')} · <time dateTime={event.at}>{event.at}</time>
-                    {event.instructions && <p>{event.instructions} · Criteria: {event.criteria}</p>}
-                    {(event.note || event.reasons || event.content) && <p className={styles.content}>{event.note || event.reasons || event.content}</p>}
-                  </li>
-                ))}
-              </ol>
-            </details>
+            {task.review && <p><strong>Emma’s independent review · version {task.review.version} · {task.review.verdict}</strong> {task.review.reasons}</p>}
+            <AssignmentHistory task={task} />
             {task.pause && <><p role="status">{task.pause}</p><button type="button" disabled={busy} onClick={() => act('retry', { id: task.id })}>Resume with Omar</button></>}
             {['blocked', 'quality_blocked'].includes(task.status) && (
               <form onSubmit={(event) => {
@@ -349,26 +374,17 @@ export default function Office() {
                 <button type="submit" disabled={busy}>Add evidence and reopen</button>
               </form>
             )}
-            {task.status === 'awaiting_owner_review' && (
-              <form onSubmit={(event) => {
-                event.preventDefault()
-                void act('decide', { id: task.id, accepted: event.nativeEvent.submitter?.value === 'accept', note: new FormData(event.currentTarget).get('note') || (event.nativeEvent.submitter?.value === 'accept' ? 'Approved by Nabil.' : '') })
-              }}>
-                <label htmlFor={'note-' + task.id}>Comments for the team (required for changes)</label>
-                <textarea id={'note-' + task.id} maxLength={2000} name="note" />
-                <div className={styles.heading}>
-                  <button type="submit" value="accept" disabled={busy}>Approve</button>
-                  <button type="submit" value="revise" disabled={busy}>Request revision</button>
-                </div>
-              </form>
-            )}
+            {task.status === 'awaiting_owner_review' && <DraftDecision task={task} act={act} busy={busy} open={openTask} />}
           </article>
         ))}
-        {view === 'work' && assignments.some(task => task.status === 'completed') && <details open={assignments.some(task => task.id === selectedTask && task.status === 'completed') || undefined}>
-          <summary>Reviewed work</summary>
-          {assignments.filter(task => task.status === 'completed').map(task => <article id={'task-' + task.id} key={task.id}>
-            <strong>{task.brief}</strong><p className={styles.content}>{task.deliverable?.content}</p>
-            {task.kind === 'delivery' && <p>{roles[task.delegation.specialist].name} · {task.deadline} · Emma’s review: {task.review?.reasons}</p>}
+        {view === 'work' && assignments.some(archivedDraft) && <details open={assignments.some(task => task.id === selectedTask && archivedDraft(task)) || undefined}>
+          <summary>Internal drafts and historical records</summary>
+          {assignments.filter(archivedDraft).map(task => <article id={'task-' + task.id} key={task.id}>
+            <strong>{task.brief}</strong>
+            <p>{archivedDraftLabel(task)}{task.deliverable?.version && ' · version ' + task.deliverable.version}</p>
+            {task.deliverable && <p className={styles.content}>{task.deliverable.content}</p>}
+            {task.review && <p>Emma’s review · {task.review.verdict} · {task.review.reasons}</p>}
+            <AssignmentHistory task={task} />
             {askButton(task)}
           </article>)}
         </details>}
