@@ -32,8 +32,8 @@ export function WorkSummary({ tasks, open }) {
   return <aside className={styles.workSummary}><h2>Office today</h2>
     <dl>{[['In progress',pending.filter(t=>!blocked(t) && !needsDecision(t)).length],
       ['Needs attention',pending.filter(blocked).length],
-      ['For your approval',pending.filter(needsDecision).length],
-      ['Completed',tasks.length-pending.length]].map(([name,n])=><div key={name}><dt>{name}</dt><dd>{n}</dd></div>)}</dl>
+      ['Your decisions',tasks.filter(needsDecision).length],
+      ['Closed work records',tasks.length-pending.length]].map(([name,n])=><div key={name}><dt>{name}</dt><dd>{n}</dd></div>)}</dl>
     {pending.slice(0,3).map(t=><button type="button" key={t.id} onClick={()=>open(t)}><strong>{t.brief}</strong><small>{nextStep(t)}</small></button>)}
   </aside>
 }
