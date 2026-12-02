@@ -13,7 +13,8 @@ const stage = (job) =>
     : {
         intake: 'Planning',
         produce: 'Preparing',
-        qa: 'Quality review',
+        qa: 'Emma’s review',
+        endorse: 'Omar’s sign-off',
         done: 'Finished',
         cancelled: 'Superseded'
       }[job.stage]
@@ -21,12 +22,38 @@ const usd = (cents) => (cents / 100).toFixed(2)
 
 function Settings({ data, submit, busy, close }) {
   const [agent, setAgent] = useState('omar')
+  const [usage, setUsage] = useState(null)
+  useEffect(() => {
+    const control = new AbortController()
+    fetch('/api/office?usage=month', { signal: control.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((value) => {
+        if (!control.signal.aborted) setUsage(value)
+      })
+      .catch(() => {})
+    return () => control.abort()
+  }, [])
   return (
     <aside className={s.settings} aria-label="Settings">
       <div className={s.row}>
         <h2>Settings</h2>
         <button onClick={close}>Close</button>
       </div>
+      {usage && (
+        <p>
+          Office usage · {usage.month} · US${usage.spent.toFixed(4)} recorded · US${usage.held.toFixed(4)} reserved
+        </p>
+      )}
+      {usage?.objectives?.length > 0 && (
+        <details>
+          <summary>Recorded cost by objective</summary>
+          {usage.objectives.map((o, i) => (
+            <p key={i}>
+              {o.title} · US${o.dollars.toFixed(4)}
+            </p>
+          ))}
+        </details>
+      )}
       <form
         key={agent}
         onSubmit={(e) => {
@@ -85,6 +112,35 @@ function Settings({ data, submit, busy, close }) {
           Save allowance
         </button>
       </form>
+      <details>
+        <summary>Evidence for the team</summary>
+        {(data.evidence || []).map((e) => (
+          <p key={e.source}>
+            {e.source} · version {e.version} · {day(e.at)}
+          </p>
+        ))}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            const form = e.currentTarget
+            const fields = new FormData(form)
+            submit({ action: 'evidence', source: fields.get('source'), fact: fields.get('fact') }, () =>
+              form.reset()
+            )
+          }}
+        >
+          <label>
+            Document reference or public source URL
+            <input name="source" required maxLength={300} />
+          </label>
+          <label>
+            Dated finding or report extract
+            <textarea name="fact" required maxLength={1000} />
+          </label>
+          <small>Use the same reference to correct a finding and trigger review of affected work.</small>
+          <button disabled={busy}>Save evidence</button>
+        </form>
+      </details>
       <button
         onClick={async () => {
           if ((await fetch('/api/logout', { method: 'POST' })).ok) location.reload()
@@ -98,7 +154,7 @@ function Settings({ data, submit, busy, close }) {
 
 function OutputReader({ item, data, onClose, submit, busy, startEditing = false }) {
   const [editing, setEditing] = useState(startEditing)
-  const [text, setText] = useState(item.body)
+  const [text, setText] = useState(item.gate ? '' : item.body)
   const [notice, setNotice] = useState('')
   const paper = useRef(null)
   function download() {
@@ -127,10 +183,10 @@ function OutputReader({ item, data, onClose, submit, busy, startEditing = false 
           }}
         >
           <label>
-            Your edit
+            {item.gate ? 'What should Omar revise?' : 'Your edit'}
             <textarea required maxLength={6000} rows={10} value={text} onChange={(e) => setText(e.target.value)} />
           </label>
-          <button disabled={busy}>Send to Emma</button>
+          <button disabled={busy}>{item.gate ? 'Request revision' : 'Send to Emma'}</button>
         </form>
       ) : (
         <div ref={paper} className={s.paper}>
@@ -167,10 +223,12 @@ function OutputReader({ item, data, onClose, submit, busy, startEditing = false 
       <small aria-live="polite">{notice}</small>
       <details>
         <summary>Review and sources</summary>
-        <p>{item.review}</p>
+        <p>Emma · {item.review}</p>
+        {item.endorsement && <p>Omar · {item.endorsement}</p>}
         {Object.entries(item.sources || {}).map(([key, source]) => (
           <p key={key}>
-            {key === 'website' ? 'Website' : 'Website visits'} · {source.source || source.note}
+            {key === 'website' ? 'Website' : key === 'sampleReport' ? 'Sample report' : 'Website visits'} ·{' '}
+            {source.source || source.note}
             {source.through && ' · ' + source.from + ' to ' + source.through}
             {source.visits != null && ' · ' + source.visits + ' recorded visits'}
           </p>
@@ -222,7 +280,8 @@ function Team({ data, submit, busy }) {
             <legend>Tools allowed</legend>
             {[
               ['website', 'Read website'],
-              ['analytics', 'Read visit totals']
+              ['analytics', 'Read visit totals'],
+              ['sampleReport', 'Read published sample report']
             ].map(([key, title]) => (
               <label key={key}>
                 <input type="checkbox" value={key} name="tools" />
@@ -395,6 +454,37 @@ export default function Office() {
             <h1>Omar</h1>
             <p className={s.meta}>General Manager</p>
           </div>
+          <details>
+            <summary>Objectives and decisions</summary>
+            {data.objectives
+              .filter((o) => !['superseded', 'historical'].includes(o.status))
+              .map((o) => {
+                const jobs = data.jobs.filter((j) => j.objective === o.id && active(j))
+                const latest = data.outputs.find((out) => out.objective === o.id)
+                return (
+                  <article className={s.card} key={o.id}>
+                    <strong>{o.label || o.title}</strong>
+                    <p>{o.status}</p>
+                    {jobs.map((j) => (
+                      <p key={j.id}>
+                        {data.agents[j.agent]?.name} · {j.title} ·{' '}
+                        {j.pause || (j.waitingFor?.length ? 'Waiting for ' + j.waitingFor.join(', ') : stage(j))}
+                        {j.resume && ' · Retry ' + new Date(j.resume).toLocaleString('en-GB')}
+                      </p>
+                    ))}
+                    {latest && <button onClick={() => read(latest.id)}>{latest.title} ↗</button>}
+                    {o.status === 'Earlier result awaiting verification' && (
+                      <button disabled={busy} onClick={() => submit({ action: 'reassess', objective: o.id })}>
+                        Request current review
+                      </button>
+                    )}
+                  </article>
+                )
+              })}
+            {data.lastPulse && (
+              <small>Last scheduled check · {new Date(data.lastPulse).toLocaleString('en-GB')}</small>
+            )}
+          </details>
           <div ref={thread} className={s.thread} role="log" aria-label="Conversation with Omar">
             {data.messages.map((m) => {
               const items = (m.outputs || []).map((id) => data.outputs.find((o) => o.id === id)).filter(Boolean)
@@ -419,10 +509,16 @@ export default function Office() {
                       </small>
                       <div className={s.actions}>
                         <button disabled={busy} onClick={() => review(pending, 'approve')}>
-                          Approve
+                          {pending[0].gate === 'plan'
+                            ? 'Approve plan and start'
+                            : pending[0].gate === 'result'
+                              ? 'Accept result'
+                              : 'Approve'}
                         </button>
                         {pending.length === 1 ? (
-                          <button onClick={() => read(pending[0].id, true)}>Edit</button>
+                          <button onClick={() => read(pending[0].id, true)}>
+                            {pending[0].gate ? 'Request revision' : 'Edit'}
+                          </button>
                         ) : (
                           <details>
                             <summary>Edit</summary>
@@ -451,9 +547,27 @@ export default function Office() {
                     </div>
                   )}
                   {failed?.pause && !failed.resume && (
-                    <button disabled={busy} onClick={() => submit({ action: 'retry', jobId: failed.id })}>
-                      Retry
-                    </button>
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault()
+                        const charge = new FormData(e.currentTarget).get('charge')
+                        submit({
+                          action: 'retry',
+                          jobId: failed.id,
+                          confirmUsage: Boolean(failed.uncertain),
+                          reservation: failed.reservation,
+                          charge
+                        })
+                      }}
+                    >
+                      {failed.uncertain && (
+                        <label>
+                          Verified provider charge for this call (US$)
+                          <input name="charge" inputMode="decimal" required />
+                        </label>
+                      )}
+                      <button disabled={busy}>{failed.uncertain ? 'Record charge and retry' : 'Retry'}</button>
+                    </form>
                   )}
                 </article>
               )
